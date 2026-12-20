@@ -56,15 +56,19 @@ pub async fn run_stdio_bridge(
     let mut sock_lines = BufReader::new(&mut sock_read).lines();
     let mut stdout = tokio::io::stdout();
 
+    let mut stdin_open = true;
     loop {
         tokio::select! {
-            line = stdin_lines.next_line() => match line {
+            line = stdin_lines.next_line(), if stdin_open => match line {
                 Ok(Some(text)) => {
                     sock_write.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
                     sock_write.write_all(b"\n").await.map_err(|e| e.to_string())?;
                     sock_write.flush().await.map_err(|e| e.to_string())?;
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    stdin_open = false;
+                    sock_write.shutdown().await.map_err(|e| e.to_string())?;
+                }
                 Err(e) => return Err(format!("stdin error: {e}")),
             },
             line = sock_lines.next_line() => match line {
