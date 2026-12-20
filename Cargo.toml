@@ -6,20 +6,31 @@ rust-version = "1.95"
 license = "Apache-2.0"
 
 [dependencies]
+aho-corasick = "1.1"
 arc-swap = "1.9"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 getrandom = "0.4"
 globset = "0.4"
+http = "1"
+http-body-util = "0.1"
 oo7 = { version = "0.7.3", default-features = false, features = ["tokio", "native_crypto"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
-rustix = { version = "1.1", features = ["fs", "process"] }
+rmcp = { version = "=3.13.0", features = ["server", "macros", "elicitation", "transport-streamable-http-server", "transport-streamable-http-server-session", "transport-io"] }
+rustix = { version = "1.1", features = ["fs", "net", "process", "system"] }
+schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+subtle = "2.6"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "net", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
+tower = { version = "0.5", features = ["limit", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
 zbus = { version = "6", default-features = false, features = ["tokio"] }

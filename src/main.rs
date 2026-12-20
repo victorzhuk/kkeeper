@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -11,6 +11,12 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliFileEnvMode {
+    Tmpfs,
+    Memfd,
 }
 
 #[derive(Subcommand)]
@@ -36,6 +42,41 @@ enum Commands {
     Grants {
         #[command(subcommand)]
         command: GrantsCommands,
+    },
+    Stdio {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Token {
+        #[command(subcommand)]
+        command: TokenCommands,
+    },
+    Run {
+        #[arg(long, default_value = "codex")]
+        agent: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long = "env")]
+        env_specs: Vec<String>,
+        #[arg(long = "env-file")]
+        env_files: Vec<PathBuf>,
+        #[arg(long = "file-env")]
+        file_env_specs: Vec<String>,
+        #[arg(long, value_enum, default_value_t = CliFileEnvMode::Tmpfs)]
+        file_env_mode: CliFileEnvMode,
+        #[arg(long = "no-redact")]
+        no_redact: Vec<String>,
+        #[arg(long, default_value_t = kkeeper::cli::redact::DEFAULT_MIN_REDACT_LEN)]
+        min_redact_len: usize,
+        #[arg(long)]
+        allow_non_tmpfs: bool,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    ConfigSnippet {
+        agent: String,
     },
 }
 
@@ -68,10 +109,24 @@ enum GrantsCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum TokenCommands {
+    Create {
+        agent: String,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    List,
+    Revoke {
+        token_id: String,
+    },
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let cli = Cli::parse();
     let admin_sock = kkeeper::cli::operator::admin_socket_path(cli.runtime_dir.as_deref());
+    let tokens_path = kkeeper::transport::tokens::default_tokens_path();
 
     let result = match cli.command.unwrap_or(Commands::Daemon { config: None }) {
         Commands::Daemon { config } => {
@@ -132,6 +187,56 @@ async fn main() {
         Commands::Grants {
             command: GrantsCommands::Revoke { id, all },
         } => kkeeper::cli::operator::cmd_grants_revoke(&admin_sock, id, all).await,
+        Commands::Stdio { agent, project } => {
+            kkeeper::cli::stdio::run_stdio_bridge(cli.runtime_dir.as_deref(), agent, project)
+                .await
+                .map(|()| String::new())
+        }
+        Commands::Token {
+            command: TokenCommands::Create { agent, label },
+        } => kkeeper::cli::token::cmd_token_create(&tokens_path, &admin_sock, agent, label).await,
+        Commands::Token {
+            command: TokenCommands::List,
+        } => kkeeper::cli::token::cmd_token_list(&tokens_path),
+        Commands::Token {
+            command: TokenCommands::Revoke { token_id },
+        } => kkeeper::cli::token::cmd_token_revoke(&tokens_path, &admin_sock, token_id).await,
+        Commands::Run {
+            agent,
+            project,
+            env_specs,
+            env_files,
+            file_env_specs,
+            file_env_mode,
+            no_redact,
+            min_redact_len,
+            allow_non_tmpfs,
+            cmd,
+        } => {
+            let mode = match file_env_mode {
+                CliFileEnvMode::Tmpfs => kkeeper::cli::run::FileEnvMode::Tmpfs,
+                CliFileEnvMode::Memfd => kkeeper::cli::run::FileEnvMode::Memfd,
+            };
+            match kkeeper::cli::run::run_command(kkeeper::cli::run::RunOptions {
+                runtime_dir: cli.runtime_dir,
+                agent,
+                project,
+                env_specs,
+                env_files,
+                file_env_specs,
+                file_env_mode: mode,
+                no_redact,
+                min_redact_len,
+                allow_non_tmpfs,
+                cmd,
+            })
+            .await
+            {
+                Ok(code) => std::process::exit(code),
+                Err(err) => Err(err),
+            }
+        }
+        Commands::ConfigSnippet { agent } => kkeeper::cli::snippet::render_snippet(&agent),
     };
 
     match result {

@@ -5,5 +5,7 @@ pub mod control;
 pub mod daemon;
 pub mod engine;
 pub mod kernel;
+pub mod lease;
 pub mod policy;
 pub mod prompt;
+pub mod transport;

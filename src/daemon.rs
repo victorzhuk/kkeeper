@@ -356,22 +356,120 @@ pub async fn run_daemon(config_path: &Path, factories: &Factories) -> Result<(),
         factories,
         SdNotify::from_env(),
     )?);
-    let admin_path = core
-        .reloader
-        .current()
-        .config
-        .runtime_dir
-        .join("admin.sock");
+    let snap = core.reloader.current();
+    let runtime_dir = snap.config.runtime_dir.clone();
+
+    let leases = crate::lease::LeaseManager::open_and_sweep(
+        &runtime_dir,
+        snap.config.leases.allow_non_tmpfs_leases,
+        snap.config.leases.default_ttl_secs,
+        snap.config.leases.max_lease_ttl_secs,
+    )
+    .map_err(|e| DaemonError::RuntimeDir(e.to_string()))?;
+
+    let tokens_path = config_path
+        .parent()
+        .map(|p| p.join("tokens.toml"))
+        .unwrap_or_else(crate::transport::tokens::default_tokens_path);
+    let token_store = crate::transport::tokens::LiveTokenStore::load(tokens_path)
+        .map_err(DaemonError::RuntimeDir)?;
+
+    let mut admin_hooks = crate::control::AdminHooks::default();
+    let leases_count = Arc::clone(&leases);
+    admin_hooks.lease_count = Some(Arc::new(move || leases_count.active_count()));
+
+    let http_state = if snap.config.transport.http.enabled {
+        let addr: std::net::SocketAddr =
+            snap.config.transport.http.listen.parse().map_err(|e| {
+                DaemonError::RuntimeDir(format!("invalid http listen address: {e}"))
+            })?;
+        let state = Arc::new(crate::transport::http::HttpTransportState {
+            core: Arc::clone(&core),
+            leases: Arc::clone(&leases),
+            tokens: Arc::clone(&token_store),
+            sessions: Arc::new(crate::transport::http::HttpSessionRegistry::default()),
+            session_manager: Arc::new(
+                rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
+            ),
+            bound_port: addr.port(),
+            allow_non_loopback: snap.config.transport.http.allow_non_loopback,
+        });
+        let http_cancel = core.shutdown.clone();
+        let http_state_srv = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Err(err) =
+                crate::transport::http::serve_http(addr, http_state_srv, http_cancel).await
+            {
+                tracing::error!(error = %err, "HTTP transport failed");
+            }
+        });
+        Some(state)
+    } else {
+        None
+    };
+
+    let sync_tokens = Arc::clone(&token_store);
+    let sync_http = http_state.clone();
+    admin_hooks.token_sync = Some(Arc::new(move |expected_rev| {
+        let tokens = Arc::clone(&sync_tokens);
+        let http = sync_http.clone();
+        Box::pin(async move {
+            let (rev, newly_revoked) = tokens.reload()?;
+            if rev < expected_rev {
+                return Err(format!(
+                    "token store revision {rev} < expected {expected_rev}"
+                ));
+            }
+            if let Some(http_state) = http {
+                for tid in newly_revoked {
+                    http_state.revoke_token_sessions(&tid).await;
+                }
+            }
+            Ok(rev)
+        })
+    }));
+
+    let admin_path = runtime_dir.join("admin.sock");
     let admin_listener = crate::control::bind_private_uds(&admin_path)?;
-    let admin_cancel = core.shutdown.clone();
     let admin_task = tokio::spawn(crate::control::serve_admin_socket(
         admin_listener,
         Arc::clone(&core),
-        crate::control::AdminHooks::default(),
-        admin_cancel,
+        admin_hooks,
+        core.shutdown.clone(),
     ));
+
+    let (daemon_listener, per_agent_listeners) = crate::transport::uds::bind_agent_sockets(
+        &runtime_dir,
+        &snap.config.transport.uds.per_agent_sockets,
+    )?;
+    let mut uds_tasks = Vec::new();
+    let mut socket_paths = vec![admin_path.clone(), runtime_dir.join("daemon.sock")];
+    uds_tasks.push(tokio::spawn(crate::transport::uds::serve_agent_socket(
+        daemon_listener,
+        None,
+        Arc::clone(&core),
+        Arc::clone(&leases),
+        core.shutdown.clone(),
+    )));
+    for (agent, path, listener) in per_agent_listeners {
+        socket_paths.push(path);
+        uds_tasks.push(tokio::spawn(crate::transport::uds::serve_agent_socket(
+            listener,
+            Some(agent),
+            Arc::clone(&core),
+            Arc::clone(&leases),
+            core.shutdown.clone(),
+        )));
+    }
+
     let res = core.run_until_signal().await;
+    leases.revoke_all();
     let _ = admin_task.await;
-    let _ = fs::remove_file(&admin_path);
+    for t in uds_tasks {
+        let _ = t.await;
+    }
+    for path in socket_paths {
+        let _ = fs::remove_file(&path);
+    }
     res
 }
