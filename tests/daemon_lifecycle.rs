@@ -334,3 +334,67 @@ fn parses_docs_configuration_toml_examples_with_substitute_factories() {
     assert!(reg.prompter("rofi").is_some());
     assert!(reg.prompter("command-tern").is_some());
 }
+
+#[test]
+fn daemon_binary_starts_with_missing_default_config_and_rejects_missing_explicit_config() {
+    use std::process::Command;
+    use std::thread;
+    use std::time::Instant;
+
+    let bin = env!("CARGO_BIN_EXE_kkeeper");
+    let dir = tempdir().unwrap();
+    let cfg_home = dir.path().join("config");
+    let xdg_run = dir.path().join("run");
+    let state_home = dir.path().join("state");
+    let kkeeper_run = xdg_run.join("kkeeper");
+    fs::create_dir_all(&cfg_home).unwrap();
+    fs::create_dir_all(&xdg_run).unwrap();
+    fs::set_permissions(&xdg_run, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&state_home).unwrap();
+
+    let missing_explicit = dir.path().join("nonexistent.toml");
+    let explicit_out = Command::new(bin)
+        .args(["daemon", "--config", missing_explicit.to_str().unwrap()])
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .unwrap();
+    assert!(!explicit_out.status.success());
+
+    let mut child = Command::new(bin)
+        .arg("daemon")
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env("XDG_RUNTIME_DIR", &xdg_run)
+        .env("XDG_STATE_HOME", &state_home)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .spawn()
+        .unwrap();
+
+    let admin_sock = kkeeper_run.join("admin.sock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !admin_sock.exists() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(admin_sock.exists(), "admin.sock did not appear");
+
+    let status_out = Command::new(bin)
+        .args(["--runtime-dir", kkeeper_run.to_str().unwrap(), "status"])
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .env("XDG_RUNTIME_DIR", &xdg_run)
+        .env("XDG_STATE_HOME", &state_home)
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "status stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+
+    let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "daemon exit status: {exit}");
+}

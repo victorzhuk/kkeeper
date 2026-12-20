@@ -138,6 +138,7 @@ async fn main() {
                 .compact()
                 .init();
 
+            let allow_missing_default = config.is_none();
             let config_path = config.unwrap_or_else(kkeeper::config::default_config_path);
             let mut factories = kkeeper::kernel::Factories::default();
             if let Err(err) = kkeeper::engine::register_builtin_engine_factories(&mut factories) {
@@ -148,7 +149,7 @@ async fn main() {
                 eprintln!("kkeeper: failed to register prompter factories: {err}");
                 std::process::exit(1);
             }
-            kkeeper::daemon::run_daemon(&config_path, &factories)
+            kkeeper::daemon::run_daemon(&config_path, allow_missing_default, &factories)
                 .await
                 .map(|()| String::new())
                 .map_err(|e| e.to_string())

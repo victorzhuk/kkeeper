@@ -458,10 +458,29 @@ fn default_true() -> bool {
 }
 
 pub fn load_config(config_path: &Path) -> Result<ResolvedConfig, ConfigError> {
-    let base_text = fs::read_to_string(config_path).map_err(|source| ConfigError::Io {
-        path: config_path.to_path_buf(),
-        source,
-    })?;
+    load_config_with_fallback(config_path, false).map(|(cfg, _)| cfg)
+}
+
+pub fn load_config_or_default(config_path: &Path) -> Result<(ResolvedConfig, bool), ConfigError> {
+    load_config_with_fallback(config_path, true)
+}
+
+fn load_config_with_fallback(
+    config_path: &Path,
+    allow_missing_base: bool,
+) -> Result<(ResolvedConfig, bool), ConfigError> {
+    let (base_text, used_defaults) = match fs::read_to_string(config_path) {
+        Ok(text) => (text, false),
+        Err(err) if allow_missing_base && err.kind() == std::io::ErrorKind::NotFound => {
+            (String::new(), true)
+        }
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: config_path.to_path_buf(),
+                source,
+            });
+        }
+    };
     let base_name = config_path.display().to_string();
 
     let mut drop_ins = Vec::new();
@@ -498,7 +517,8 @@ pub fn load_config(config_path: &Path) -> Result<ResolvedConfig, ConfigError> {
         .iter()
         .map(|(n, c)| (n.as_str(), c.as_str()))
         .collect();
-    load_config_named(&base_name, &base_text, &drop_in_refs)
+    let resolved = load_config_named(&base_name, &base_text, &drop_in_refs)?;
+    Ok((resolved, used_defaults))
 }
 
 pub fn load_config_from_str(
@@ -1359,5 +1379,23 @@ listen = "0.0.0.0:8787"
         )
         .unwrap_err();
         assert!(err.to_string().contains("loopback"));
+    }
+
+    #[test]
+    fn load_config_or_default_returns_fail_closed_defaults_when_missing() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("config.toml");
+
+        assert!(matches!(
+            load_config(&missing),
+            Err(super::ConfigError::Io { .. })
+        ));
+
+        let (cfg, used_defaults) = super::load_config_or_default(&missing).unwrap();
+        assert!(used_defaults);
+        assert!(cfg.engines.is_empty());
+        assert!(cfg.agents.is_empty());
+        assert!(!cfg.transport.http.enabled);
+        assert_eq!(cfg.prompters.default_chain, vec!["cli".to_string()]);
     }
 }

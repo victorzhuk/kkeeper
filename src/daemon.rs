@@ -223,7 +223,27 @@ impl DaemonCore {
         factories: &Factories,
         sd_notify: SdNotify,
     ) -> Result<Self, DaemonError> {
-        let cfg = load_config(config_path)?;
+        Self::start_with_options(config_path, false, factories, sd_notify)
+    }
+
+    pub fn start_with_options(
+        config_path: &Path,
+        allow_missing_config: bool,
+        factories: &Factories,
+        sd_notify: SdNotify,
+    ) -> Result<Self, DaemonError> {
+        let cfg = if allow_missing_config {
+            let (cfg, used_defaults) = crate::config::load_config_or_default(config_path)?;
+            if used_defaults {
+                tracing::warn!(
+                    path = %config_path.display(),
+                    "config file not found; starting with fail-closed defaults"
+                );
+            }
+            cfg
+        } else {
+            load_config(config_path)?
+        };
         let dir_fd = prepare_runtime_dir(&cfg.runtime_dir)?;
         let runtime_lock = acquire_runtime_lock(&dir_fd, &cfg.runtime_dir)?;
         drop(dir_fd);
@@ -350,9 +370,14 @@ impl DaemonCore {
     }
 }
 
-pub async fn run_daemon(config_path: &Path, factories: &Factories) -> Result<(), DaemonError> {
-    let core = Arc::new(DaemonCore::start(
+pub async fn run_daemon(
+    config_path: &Path,
+    allow_missing_config: bool,
+    factories: &Factories,
+) -> Result<(), DaemonError> {
+    let core = Arc::new(DaemonCore::start_with_options(
         config_path,
+        allow_missing_config,
         factories,
         SdNotify::from_env(),
     )?);
