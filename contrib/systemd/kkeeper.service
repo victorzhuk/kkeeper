@@ -2,6 +2,8 @@
 Description=kkeeper local secret broker daemon
 After=graphical-session.target
 PartOf=graphical-session.target
+StartLimitIntervalSec=30s
+StartLimitBurst=5
 
 [Service]
 Type=notify
