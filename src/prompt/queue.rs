@@ -589,7 +589,21 @@ mod tests {
     }
 
     struct BlockingPrompter {
+        started: Arc<tokio::sync::Notify>,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct CancelObserve {
+        token: CancellationToken,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for CancelObserve {
+        fn drop(&mut self) {
+            if self.token.is_cancelled() {
+                self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
 
     impl Prompter for BlockingPrompter {
@@ -604,8 +618,14 @@ mod tests {
             _req: &ApprovalRequest,
             cancel: CancellationToken,
         ) -> BoxFuture<'_, PromptResult> {
+            let started = Arc::clone(&self.started);
             let flag = Arc::clone(&self.cancelled);
             Box::pin(async move {
+                let _obs = CancelObserve {
+                    token: cancel.clone(),
+                    flag: Arc::clone(&flag),
+                };
+                started.notify_one();
                 cancel.cancelled().await;
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 PromptResult::Cancelled
@@ -665,9 +685,11 @@ approval_timeout_secs = 30
 max_grant_ttl_secs = 120
 "#,
         );
+        let started = Arc::new(tokio::sync::Notify::new());
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let chain = PrompterChain::new(
             vec![Arc::new(BlockingPrompter {
+                started: Arc::clone(&started),
                 cancelled: Arc::clone(&cancelled),
             })],
             true,
@@ -703,6 +725,7 @@ max_grant_ttl_secs = 120
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
+        started.notified().await;
 
         let resolved = queue
             .resolve(&pending_id, ResolveDecision::AllowTtl(9999), None)
