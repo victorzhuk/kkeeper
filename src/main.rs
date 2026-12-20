@@ -4,7 +4,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "kkeeper", about = "Local secret broker daemon and CLI")]
+#[command(
+    name = "kkeeper",
+    version,
+    about = "Local secret broker daemon and CLI"
+)]
 struct Cli {
     #[arg(long, global = true)]
     runtime_dir: Option<PathBuf>,

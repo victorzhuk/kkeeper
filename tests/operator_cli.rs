@@ -239,3 +239,17 @@ fn docs_approvals_toml_parses_strictly() {
     assert!(cfg.prompters.adapters.contains_key("command-tern"));
     assert!(cfg.prompters.adapters.contains_key("http-ask"));
 }
+
+#[test]
+fn version_flag_prints_package_version_without_daemon() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kkeeper"))
+        .arg("--version")
+        .env("XDG_RUNTIME_DIR", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("kkeeper {}", env!("CARGO_PKG_VERSION"))
+    );
+}
