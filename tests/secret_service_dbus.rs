@@ -632,3 +632,70 @@ async fn encrypted_dbus_lifecycle_and_safety_contracts() {
     assert!(state3.lock().unwrap().wire_calls.is_empty());
     conn3.close().await.unwrap();
 }
+
+const CHILD_PROVIDER_BUS_ENV: &str = "KKEEPER_TEST_NON_DUMPABLE_PROVIDER_BUS";
+
+// Runs only as the child process spawned by `non_dumpable_provider_is_verified_by_uid_and_comm`.
+#[tokio::test]
+async fn non_dumpable_provider_child() {
+    let Ok(bus_addr) = std::env::var(CHILD_PROVIDER_BUS_ENV) else {
+        return;
+    };
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable).unwrap();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let _server = start_mock_server(&bus_addr, state).await;
+    std::future::pending::<()>().await;
+}
+
+#[tokio::test]
+async fn non_dumpable_provider_is_verified_by_uid_and_comm() {
+    let bus = PrivateBus::start().await;
+    let pool = Arc::new(CollectionLockPool::default());
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "non_dumpable_provider_child", "--test-threads=1"])
+        .env(CHILD_PROVIDER_BUS_ENV, &bus.address)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+
+    let any = DbusSecretServiceTransport::with_bus_address(
+        bus.address.clone(),
+        ProviderMatcher::AnyForTest,
+        Arc::clone(&pool),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while any.health("default").await != EngineHealth::Ready {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "child provider never became ready"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let exe_err = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap_err();
+    assert_eq!(exe_err.kind(), std::io::ErrorKind::PermissionDenied);
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
+    let comm = comm.trim_end().to_string();
+
+    let matching = DbusSecretServiceTransport::with_bus_address(
+        bus.address.clone(),
+        ProviderMatcher::exe_basenames([comm]),
+        Arc::clone(&pool),
+    );
+    assert_eq!(matching.health("default").await, EngineHealth::Ready);
+
+    let foreign = DbusSecretServiceTransport::with_bus_address(
+        bus.address.clone(),
+        ProviderMatcher::exe_basenames(["keepassxc", "gnome-keyring-daemon"]),
+        Arc::clone(&pool),
+    );
+    assert_eq!(foreign.health("default").await, EngineHealth::Unavailable);
+    let err = foreign
+        .list_items("default", Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Unavailable(_)));
+}

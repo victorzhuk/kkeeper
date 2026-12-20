@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -136,19 +137,71 @@ impl ProviderMatcher {
                     .map_err(|e| {
                         EngineError::Unavailable(format!("failed to read provider pid: {e}"))
                     })?;
-                let exe = fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| {
-                    EngineError::Unavailable(format!("failed to read provider exe: {e}"))
-                })?;
-                let base = exe.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-                if allowed.iter().any(|name| name == base) {
-                    Ok(())
-                } else {
-                    Err(EngineError::Unavailable(format!(
-                        "unexpected secret service provider '{base}'"
-                    )))
+                let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+                match fs::read_link(proc_dir.join("exe")) {
+                    Ok(exe) => {
+                        let base = exe.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+                        if allowed.iter().any(|name| name == base) {
+                            Ok(())
+                        } else {
+                            Err(EngineError::Unavailable(format!(
+                                "unexpected secret service provider '{base}'"
+                            )))
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        verify_non_dumpable_provider(
+                            &proc_dir,
+                            allowed,
+                            rustix::process::getuid().as_raw(),
+                        )
+                    }
+                    Err(e) => Err(EngineError::Unavailable(format!(
+                        "failed to read provider exe: {e}"
+                    ))),
                 }
             }
         }
+    }
+}
+
+// The kernel keeps at most TASK_COMM_LEN - 1 bytes of a task name.
+const TASK_COMM_MAX_BYTES: usize = 15;
+
+// Non-dumpable providers (KeePassXC) hide /proc/<pid>/exe from same-user peers,
+// while /proc/<pid>/status and /proc/<pid>/comm stay readable.
+fn verify_non_dumpable_provider(
+    proc_dir: &Path,
+    allowed: &[String],
+    own_uid: u32,
+) -> Result<(), EngineError> {
+    let status = fs::read_to_string(proc_dir.join("status"))
+        .map_err(|e| EngineError::Unavailable(format!("failed to read provider status: {e}")))?;
+    let real_uid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().next())
+        .and_then(|uid| uid.parse::<u32>().ok())
+        .ok_or_else(|| EngineError::Unavailable("provider status has no uid".into()))?;
+    if real_uid != own_uid {
+        return Err(EngineError::Unavailable(
+            "secret service provider runs as another user".into(),
+        ));
+    }
+
+    let comm = fs::read_to_string(proc_dir.join("comm"))
+        .map_err(|e| EngineError::Unavailable(format!("failed to read provider comm: {e}")))?;
+    let comm = comm.strip_suffix('\n').unwrap_or(&comm);
+    let matches = allowed.iter().any(|name| {
+        let name = name.as_bytes();
+        &name[..name.len().min(TASK_COMM_MAX_BYTES)] == comm.as_bytes()
+    });
+    if matches {
+        Ok(())
+    } else {
+        Err(EngineError::Unavailable(format!(
+            "unexpected secret service provider '{comm}'"
+        )))
     }
 }
 
@@ -1048,6 +1101,68 @@ mod tests {
         CollectionLockPool, FakeSecretServiceTransport, SecretServiceTransport, UnlockBehavior,
     };
     use crate::kernel::{EngineError, EngineHealth, SecretValue};
+
+    fn fake_proc_dir(uid: u32, comm: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("status"),
+            format!("Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("comm"), format!("{comm}\n")).unwrap();
+        dir
+    }
+
+    fn allowed(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn non_dumpable_provider_with_same_uid_and_allowed_comm_is_accepted() {
+        let dir = fake_proc_dir(1000, "keepassxc");
+        super::verify_non_dumpable_provider(dir.path(), &allowed(&["keepassxc"]), 1000).unwrap();
+    }
+
+    #[test]
+    fn non_dumpable_provider_with_foreign_comm_is_rejected() {
+        let dir = fake_proc_dir(1000, "evil");
+        let err = super::verify_non_dumpable_provider(dir.path(), &allowed(&["keepassxc"]), 1000)
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Unavailable(_)));
+    }
+
+    #[test]
+    fn non_dumpable_provider_under_another_uid_is_rejected() {
+        let dir = fake_proc_dir(1001, "keepassxc");
+        let err = super::verify_non_dumpable_provider(dir.path(), &allowed(&["keepassxc"]), 1000)
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Unavailable(_)));
+    }
+
+    #[test]
+    fn non_dumpable_provider_with_unreadable_procfs_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = super::verify_non_dumpable_provider(dir.path(), &allowed(&["keepassxc"]), 1000)
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Unavailable(_)));
+    }
+
+    #[test]
+    fn non_dumpable_provider_names_compare_at_kernel_comm_limit() {
+        let dir = fake_proc_dir(1000, "gnome-keyring-d");
+        super::verify_non_dumpable_provider(dir.path(), &allowed(&["gnome-keyring-daemon"]), 1000)
+            .unwrap();
+
+        let prefix_only = fake_proc_dir(1000, "gnome");
+        assert!(
+            super::verify_non_dumpable_provider(
+                prefix_only.path(),
+                &allowed(&["gnome-keyring-daemon"]),
+                1000,
+            )
+            .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn collection_lookup_and_locked_states() {

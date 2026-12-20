@@ -47,3 +47,5 @@ busctl --user status org.freedesktop.secrets
 ```
 
 If `gnome-keyring-daemon` holds `org.freedesktop.secrets` when you expect KeePassXC, disable the Secret Service component in GNOME Keyring or configure a dedicated `collection` label/path. `kkeeper` checks the owning process executable before reading or writing items and reports `unavailable` on provider mismatch.
+
+KeePassXC marks its process non-dumpable, so the kernel denies other processes access to `/proc/<pid>/exe`. In that case only, `kkeeper` accepts the provider when its real UID equals the daemon's UID and its task name (`/proc/<pid>/comm`) equals an allowed name (`keepassxc`, `keepassxc-app` or `gnome-keyring-daemon`) cut to the kernel limit of 15 bytes. A provider run by another user, or with any other task name, stays `unavailable`.
