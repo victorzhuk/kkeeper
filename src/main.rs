@@ -10,7 +10,11 @@ async fn main() {
         .init();
 
     let config_path = kkeeper::config::default_config_path();
-    let factories = kkeeper::kernel::Factories::default();
+    let mut factories = kkeeper::kernel::Factories::default();
+    if let Err(err) = kkeeper::engine::register_builtin_engine_factories(&mut factories) {
+        tracing::error!(error = %err, "failed to register engine factories");
+        std::process::exit(1);
+    }
     if let Err(err) = kkeeper::daemon::run_daemon(&config_path, &factories).await {
         tracing::error!(error = %err, "kkeeper daemon failed");
         std::process::exit(1);

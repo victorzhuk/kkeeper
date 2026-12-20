@@ -2,12 +2,14 @@
 name = "kkeeper"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "Apache-2.0"
 
 [dependencies]
 arc-swap = "1.9"
+getrandom = "0.4"
 globset = "0.4"
+oo7 = { version = "0.7.3", default-features = false, features = ["tokio", "native_crypto"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -17,7 +19,11 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "json", "env-filter"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
 zeroize = { version = "1.9", features = ["derive"] }
 
 [dev-dependencies]
+aes = "0.9"
+cbc = "0.2"
 tempfile = "3"
+zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
