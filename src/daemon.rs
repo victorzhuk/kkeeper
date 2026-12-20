@@ -18,6 +18,7 @@ use crate::audit::{JsonlAuditSink, make_event};
 use crate::config::{ConfigError, ConfigReloader, ReloadOutcome, RuntimeSnapshot, load_config};
 use crate::kernel::{AuditSink, EngineHealth, Factories, PolicyEvaluator, Registry, RegistryError};
 use crate::policy::PolicyEngine;
+use crate::prompt::ApprovalQueue;
 
 #[derive(Debug, Error)]
 pub enum DaemonError {
@@ -209,6 +210,7 @@ pub struct DaemonCore {
     pub reloader: Arc<ConfigReloader>,
     pub registry: Arc<Registry>,
     pub policy: Arc<PolicyEngine>,
+    pub approvals: Arc<ApprovalQueue>,
     pub audit: Arc<JsonlAuditSink>,
     pub shutdown: CancellationToken,
     pub sd_notify: SdNotify,
@@ -234,14 +236,20 @@ impl DaemonCore {
         ));
         let snapshot = Arc::new(ArcSwap::from_pointee(RuntimeSnapshot::new(1, cfg)?));
         let policy = Arc::new(PolicyEngine::new(Arc::clone(&snapshot)));
+        let approvals = Arc::new(ApprovalQueue::new(
+            Arc::clone(&policy),
+            audit.clone() as Arc<dyn AuditSink>,
+        ));
         let reloader = Arc::new(ConfigReloader::new(
             config_path.to_path_buf(),
             Arc::clone(&snapshot),
         ));
 
         let policy_for_hook = Arc::clone(&policy);
+        let approvals_for_hook = Arc::clone(&approvals);
         reloader.add_invalidation_hook(Arc::new(move || {
             policy_for_hook.clear_grants();
+            approvals_for_hook.cancel_all();
         }));
 
         sd_notify.ready();
@@ -251,6 +259,7 @@ impl DaemonCore {
             reloader,
             registry,
             policy,
+            approvals,
             audit,
             shutdown: CancellationToken::new(),
             sd_notify,
@@ -289,18 +298,18 @@ impl DaemonCore {
 
     pub fn shutdown_cleanup(self) {
         self.shutdown.cancel();
+        self.approvals.cancel_all();
         self.policy.clear_grants();
         self.sd_notify.stopping();
         drop(self._runtime_lock);
     }
 
-    pub async fn run_until_signal(self) -> Result<(), DaemonError> {
+    pub async fn run_until_signal(self: Arc<Self>) -> Result<(), DaemonError> {
         let mut sighup = signal(SignalKind::hangup())?;
         let mut sigterm = signal(SignalKind::terminate())?;
         let mut sigint = signal(SignalKind::interrupt())?;
         let shutdown = self.shutdown.clone();
         let watchdog_interval = self.sd_notify.watchdog_interval();
-
         let mut watchdog = watchdog_interval.map(tokio::time::interval);
 
         loop {
@@ -333,12 +342,36 @@ impl DaemonCore {
             }
         }
 
-        self.shutdown_cleanup();
+        self.shutdown.cancel();
+        self.approvals.cancel_all();
+        self.policy.clear_grants();
+        self.sd_notify.stopping();
         Ok(())
     }
 }
 
 pub async fn run_daemon(config_path: &Path, factories: &Factories) -> Result<(), DaemonError> {
-    let core = DaemonCore::start(config_path, factories, SdNotify::from_env())?;
-    core.run_until_signal().await
+    let core = Arc::new(DaemonCore::start(
+        config_path,
+        factories,
+        SdNotify::from_env(),
+    )?);
+    let admin_path = core
+        .reloader
+        .current()
+        .config
+        .runtime_dir
+        .join("admin.sock");
+    let admin_listener = crate::control::bind_private_uds(&admin_path)?;
+    let admin_cancel = core.shutdown.clone();
+    let admin_task = tokio::spawn(crate::control::serve_admin_socket(
+        admin_listener,
+        Arc::clone(&core),
+        crate::control::AdminHooks::default(),
+        admin_cancel,
+    ));
+    let res = core.run_until_signal().await;
+    let _ = admin_task.await;
+    let _ = fs::remove_file(&admin_path);
+    res
 }

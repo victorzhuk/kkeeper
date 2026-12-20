@@ -7,9 +7,12 @@ license = "Apache-2.0"
 
 [dependencies]
 arc-swap = "1.9"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
 getrandom = "0.4"
 globset = "0.4"
 oo7 = { version = "0.7.3", default-features = false, features = ["tokio", "native_crypto"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,4 +29,5 @@ zeroize = { version = "1.9", features = ["derive"] }
 aes = "0.9"
 cbc = "0.2"
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 zbus = { version = "6", default-features = false, features = ["tokio", "service"] }

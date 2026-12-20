@@ -1,6 +1,9 @@
 pub mod audit;
+pub mod cli;
 pub mod config;
+pub mod control;
 pub mod daemon;
 pub mod engine;
 pub mod kernel;
 pub mod policy;
+pub mod prompt;
